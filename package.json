@@ -1,0 +1,13 @@
+
+{
+  "name": "t7-websocket",
+  "version": "1.0.0",
+  "description": "T7 Creator Partnership WebSocket",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
