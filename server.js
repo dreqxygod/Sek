@@ -8,14 +8,9 @@ const crypto = require("crypto");
 const PORT = process.env.PORT || 10000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 
-// No Render, configure um Persistent Disk montado em /var/data.
 const DATA_FILE =
-  process.env.DATA_FILE || path.join(__dirname, "data", "applications.json");
-
-const MAX_APPLICATIONS = 5000;
-const MAX_MESSAGE_SIZE = 16 * 1024;
-const RATE_LIMIT = 5;
-const RATE_WINDOW = 60 * 1000;
+  process.env.DATA_FILE ||
+  path.join(__dirname, "data", "applications.json");
 
 const ALLOWED_PLATFORMS = [
   "Instagram",
@@ -24,14 +19,22 @@ const ALLOWED_PLATFORMS = [
   "Roblox"
 ];
 
+const MAX_APPLICATIONS = 5000;
+const MAX_MESSAGE_SIZE = 16 * 1024;
+const RATE_LIMIT = 5;
+const RATE_WINDOW = 60 * 1000;
+const VISIT_COOLDOWN = 5000;
+
 if (!ADMIN_TOKEN || ADMIN_TOKEN.length < 32) {
-  console.error("Configure ADMIN_TOKEN com pelo menos 32 caracteres.");
+  console.error("Configure ADMIN_TOKEN with at least 32 characters.");
   process.exit(1);
 }
 
 let applications = [];
+
 const admins = new Set();
 const rateLimits = new Map();
+const recentVisits = new Map();
 
 function send(ws, data) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -42,6 +45,29 @@ function send(ws, data) {
 function safeString(value, maxLength = 300) {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, maxLength);
+}
+
+// O Render encaminha o IP original pelo X-Forwarded-For.
+// O valor é usado apenas no servidor e enviado aos administradores.
+function getClientIP(request) {
+  const forwarded = request.headers["x-forwarded-for"];
+
+  if (typeof forwarded === "string" && forwarded.trim()) {
+    return forwarded.split(",")[0].trim().slice(0, 100);
+  }
+
+  return request.socket.remoteAddress || "Unknown";
+}
+
+function safeTokenCompare(received) {
+  if (typeof received !== "string") return false;
+
+  const a = Buffer.from(received);
+  const b = Buffer.from(ADMIN_TOKEN);
+
+  if (a.length !== b.length) return false;
+
+  return crypto.timingSafeEqual(a, b);
 }
 
 function validEmail(email) {
@@ -60,10 +86,6 @@ function validProfile(profile) {
   }
 }
 
-function getClientIP(ws) {
-  return ws._socket?.remoteAddress || "unknown";
-}
-
 function checkRateLimit(ip) {
   const now = Date.now();
   let entry = rateLimits.get(ip);
@@ -78,17 +100,6 @@ function checkRateLimit(ip) {
   return entry.count <= RATE_LIMIT;
 }
 
-function safeTokenCompare(received) {
-  if (typeof received !== "string") return false;
-
-  const a = Buffer.from(received);
-  const b = Buffer.from(ADMIN_TOKEN);
-
-  if (a.length !== b.length) return false;
-
-  return crypto.timingSafeEqual(a, b);
-}
-
 async function loadApplications() {
   try {
     await fs.promises.mkdir(path.dirname(DATA_FILE), {
@@ -100,10 +111,10 @@ async function loadApplications() {
 
     applications = Array.isArray(parsed) ? parsed : [];
 
-    console.log(`Carregadas ${applications.length} candidaturas.`);
+    console.log(`Loaded ${applications.length} applications.`);
   } catch (error) {
     if (error.code !== "ENOENT") {
-      console.error("Erro ao carregar candidaturas:", error);
+      console.error("Could not load applications:", error);
     }
 
     applications = [];
@@ -124,18 +135,20 @@ function saveApplications() {
     await fs.promises.writeFile(tempFile, snapshot, "utf8");
     await fs.promises.rename(tempFile, DATA_FILE);
   }).catch(error => {
-    console.error("Erro ao salvar candidaturas:", error);
+    console.error("Could not save applications:", error);
   });
 
   return saveQueue;
 }
 
 function createApplication(platform, rawData) {
-  if (!ALLOWED_PLATFORMS.includes(platform)) {
-    return null;
-  }
+  if (!ALLOWED_PLATFORMS.includes(platform)) return null;
 
-  if (!rawData || typeof rawData !== "object" || Array.isArray(rawData)) {
+  if (
+    !rawData ||
+    typeof rawData !== "object" ||
+    Array.isArray(rawData)
+  ) {
     return null;
   }
 
@@ -162,18 +175,58 @@ function createApplication(platform, rawData) {
 }
 
 function broadcastToAdmins(message) {
-  const serialized = JSON.stringify(message);
-
   for (const admin of admins) {
-    if (admin.readyState === WebSocket.OPEN) {
-      admin.send(serialized);
-    }
+    send(admin, message);
   }
 }
 
+// Notifica o painel sobre uma visita, sem salvar o IP em arquivo.
+function registerVisit(platform, ip) {
+  if (!ALLOWED_PLATFORMS.includes(platform)) return;
+
+  const now = Date.now();
+  const key = `${ip}:${platform}`;
+  const lastVisit = recentVisits.get(key) || 0;
+
+  // Evita notificações repetidas por reconexões muito próximas.
+  if (now - lastVisit < VISIT_COOLDOWN) return;
+
+  recentVisits.set(key, now);
+
+  broadcastToAdmins({
+    type: "new_visit",
+    visit: {
+      id: crypto.randomUUID(),
+      platform,
+      ip,
+      createdAt: new Date().toISOString()
+    }
+  });
+}
+
+// Limpeza das estruturas temporárias.
+setInterval(() => {
+  const now = Date.now();
+
+  for (const [key, timestamp] of recentVisits) {
+    if (now - timestamp > 60 * 1000) {
+      recentVisits.delete(key);
+    }
+  }
+
+  for (const [ip, entry] of rateLimits) {
+    if (now - entry.start > RATE_WINDOW * 2) {
+      rateLimits.delete(ip);
+    }
+  }
+}, 60 * 1000).unref();
+
 const server = http.createServer((req, res) => {
   if (req.url === "/" || req.url === "/health") {
-    res.writeHead(200, { "Content-Type": "application/json" });
+    res.writeHead(200, {
+      "Content-Type": "application/json"
+    });
+
     return res.end(JSON.stringify({
       status: "online",
       service: "T7 WebSocket",
@@ -191,29 +244,48 @@ const wss = new WebSocket.Server({
 });
 
 server.on("upgrade", (request, socket, head) => {
-  const pathname = new URL(
-    request.url,
-    `http://${request.headers.host || "localhost"}`
-  ).pathname;
+  let pathname;
 
-  if (pathname !== "/ws") {
+  try {
+    pathname = new URL(
+      request.url,
+      `http://${request.headers.host || "localhost"}`
+    );
+  } catch {
+    socket.destroy();
+    return;
+  }
+
+  if (pathname.pathname !== "/ws") {
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
     socket.destroy();
     return;
   }
 
   wss.handleUpgrade(request, socket, head, ws => {
-    wss.emit("connection", ws, request);
+    wss.emit("connection", ws, request, pathname);
   });
 });
 
-wss.on("connection", ws => {
+wss.on("connection", (ws, request, url) => {
   ws.isAdmin = false;
+  ws.clientIP = getClientIP(request);
+
+  // A página informa sua plataforma pela URL de conexão.
+  const platform = safeString(
+    url.searchParams.get("platform"),
+    30
+  );
 
   send(ws, {
     type: "connected",
     service: "T7"
   });
+
+  // Registra a visita assim que a página abre o WebSocket.
+  if (ALLOWED_PLATFORMS.includes(platform)) {
+    registerVisit(platform, ws.clientIP);
+  }
 
   ws.on("message", async rawMessage => {
     let message;
@@ -230,7 +302,7 @@ wss.on("connection", ws => {
 
     if (!message || typeof message !== "object") return;
 
-    // Autenticação do painel administrativo.
+    // Login do administrador.
     if (message.type === "admin_auth") {
       if (!safeTokenCompare(message.token)) {
         send(ws, {
@@ -250,15 +322,13 @@ wss.on("connection", ws => {
         applications
       });
 
-      console.log("Painel administrativo conectado.");
+      console.log("Administrator connected.");
       return;
     }
 
-    // Recebimento de candidatura.
+    // Recebimento de candidaturas.
     if (message.type === "application") {
-      const ip = getClientIP(ws);
-
-      if (!checkRateLimit(ip)) {
+      if (!checkRateLimit(ws.clientIP)) {
         send(ws, {
           type: "error",
           message: "Too many submissions. Try again later."
@@ -287,20 +357,18 @@ wss.on("connection", ws => {
 
       await saveApplications();
 
-      // Confirma o recebimento para a página que enviou.
       send(ws, {
         type: "application_received",
         id: application.id
       });
 
-      // Envia a candidatura para todos os painéis autenticados.
       broadcastToAdmins({
         type: "new_application",
         application
       });
 
       console.log(
-        `Nova candidatura: ${application.platform} - ${application.data.username}`
+        `New ${application.platform} application: ${application.data.username}`
       );
 
       return;
@@ -326,13 +394,14 @@ async function start() {
   await loadApplications();
 
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`T7 WebSocket online na porta ${PORT}`);
-    console.log("Endpoint: /ws");
-    console.log(`Arquivo de dados: ${DATA_FILE}`);
+    console.log(`T7 WebSocket running on port ${PORT}`);
+    console.log("WebSocket endpoint: /ws");
+    console.log(`Applications file: ${DATA_FILE}`);
   });
 }
 
 start().catch(error => {
-  console.error("Falha ao iniciar servidor:", error);
+  console.error("Startup error:", error);
   process.exit(1);
 });
+
